@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
+import sklearn
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.cluster import KMeans
@@ -19,6 +20,10 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# Lokasi folder tempat app.py berada agar file .joblib selalu terdeteksi
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "churn_model_bundle.joblib")
 
 # Custom CSS untuk tampilan modern dan bersih
 st.markdown(
@@ -63,6 +68,7 @@ st.markdown(
         padding: 1rem 1.25rem;
         border-radius: 10px;
         margin-top: 0.75rem;
+        color: #0f172a;
     }
     </style>
     """,
@@ -107,17 +113,17 @@ SERVICE_COLS = [
 
 CLUSTER_DESCRIPTIONS = {
     0: {
-        "name": "Cluster 0 — Pelanggan Reguler (Tenure Menengah)",
+        "name": "Cluster 0 - Pelanggan Reguler (Tenure Menengah)",
         "risk_tag": "Risiko Moderat / Stabil",
         "desc": "Pelanggan dengan masa berlangganan menengah dan tagihan bulanan relatif terkendali dengan paket layanan dasar.",
     },
     1: {
-        "name": "Cluster 1 — Pelanggan Baru Tagihan Tinggi (Segmen Kritis)",
+        "name": "Cluster 1 - Pelanggan Baru Tagihan Tinggi (Segmen Kritis)",
         "risk_tag": "Risiko Churn Tertinggi (46,04% historis)",
         "desc": "Pelanggan baru (tenure rendah) dengan tagihan bulanan tinggi (umumnya Fiber Optic) dan kontrak bulanan.",
     },
     2: {
-        "name": "Cluster 2 — Pelanggan Loyal Bernilai Tinggi",
+        "name": "Cluster 2 - Pelanggan Loyal Bernilai Tinggi",
         "risk_tag": "Risiko Churn Terendah (15,26% historis)",
         "desc": "Pelanggan jangka panjang (rata-rata >58 bulan) dengan banyak layanan tambahan aktif dan tingkat retensi sangat kuat.",
     },
@@ -131,11 +137,13 @@ def engineer_features(df_input: pd.DataFrame, total_charges_median: float = 1397
     """Membersihkan data mentah Telco dan membentuk 3 fitur rekayasa sesuai notebook CRISP-DM."""
     df = df_input.copy()
 
-    # Pastikan SeniorCitizen konsisten bertipe string ('Yes'/'No')
     if "SeniorCitizen" in df.columns:
-        df["SeniorCitizen"] = df["SeniorCitizen"].replace({1: "Yes", 0: "No", "1": "Yes", "0": "No"}).astype(str)
+        df["SeniorCitizen"] = (
+            df["SeniorCitizen"]
+            .replace({1: "Yes", 0: "No", "1": "Yes", "0": "No"})
+            .astype(str)
+        )
 
-    # Konversi kolom numerik secara aman
     for col in ["tenure", "MonthlyCharges", "TotalCharges"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -148,21 +156,16 @@ def engineer_features(df_input: pd.DataFrame, total_charges_median: float = 1397
     if "TotalCharges" in df.columns:
         df["TotalCharges"] = df["TotalCharges"].fillna(total_charges_median)
 
-    # 1. TotalServices: jumlah layanan aktif bernilai 'Yes'
     available_services = [c for c in SERVICE_COLS if c in df.columns]
     df["TotalServices"] = (df[available_services] == "Yes").sum(axis=1)
-
-    # 2. AvgMonthlySpend: rasio TotalCharges terhadap tenure (hindari pembagian nol)
     df["AvgMonthlySpend"] = df["TotalCharges"] / np.maximum(df["tenure"], 1)
-
-    # 3. ChargeDiff: selisih tagihan bulanan saat ini terhadap rata-rata historis
     df["ChargeDiff"] = df["MonthlyCharges"] - df["AvgMonthlySpend"]
 
     return df
 
 
 def build_fallback_bundle() -> dict:
-    """Membangun pipeline Tuned Gradient Boosting + K-Means sintetis jika file .joblib belum tersedia."""
+    """Membangun pipeline Gradient Boosting + K-Means internal jika file .joblib tidak tersedia atau beda versi."""
     rng = np.random.default_rng(42)
     n_samples = 600
 
@@ -205,7 +208,6 @@ def build_fallback_bundle() -> dict:
         }
     )
 
-    # Simulasi label churn realistis sesuai pola dataset IBM Telco
     logit = (
         -1.2
         + 1.35 * (df_syn["Contract"] == "Month-to-month").astype(float)
@@ -251,24 +253,8 @@ def build_fallback_bundle() -> dict:
     }
 
 
-@st.cache_resource
-def load_model_bundle(uploaded_bytes=None):
-    """Memuat churn_model_bundle.joblib dari file upload, folder lokal, atau fallback."""
-    raw_bundle = None
-    source_label = ""
-
-    if uploaded_bytes is not None:
-        raw_bundle = joblib.load(io.BytesIO(uploaded_bytes))
-        source_label = "File Upload Pengguna (.joblib)"
-    elif os.path.exists("churn_model_bundle.joblib"):
-        raw_bundle = joblib.load("churn_model_bundle.joblib")
-        source_label = "Lokal: churn_model_bundle.joblib"
-    else:
-        bundle = build_fallback_bundle()
-        bundle["source_label"] = "Mode Demo Internal (Unggah churn_model_bundle.joblib untuk artefak Colab asli)"
-        return bundle
-
-    # Normalisasi kunci dictionary agar kompatibel dengan berbagai variasi penyimpanan joblib
+def _extract_bundle(raw_bundle, source_label: str):
+    """Mengekstrak komponen model dari objek hasil joblib.load."""
     if isinstance(raw_bundle, dict):
         model = (
             raw_bundle.get("model")
@@ -276,6 +262,9 @@ def load_model_bundle(uploaded_bytes=None):
             or raw_bundle.get("classifier")
             or raw_bundle.get("gb_model")
         )
+        if model is None:
+            raise ValueError("Kunci 'model' tidak ditemukan di dalam file bundle .joblib.")
+
         preprocessor = (
             raw_bundle.get("preprocessor")
             or raw_bundle.get("transformer")
@@ -286,14 +275,23 @@ def load_model_bundle(uploaded_bytes=None):
             or raw_bundle.get("kmeans_model")
             or raw_bundle.get("cluster_model")
         )
-        threshold = float(
+
+        raw_thr = (
             raw_bundle.get("threshold")
-            or raw_bundle.get("best_threshold")
-            or raw_bundle.get("optimal_threshold")
-            or 0.350
+            if raw_bundle.get("threshold") is not None
+            else (
+                raw_bundle.get("best_threshold")
+                if raw_bundle.get("best_threshold") is not None
+                else raw_bundle.get("optimal_threshold")
+            )
         )
+        threshold = float(raw_thr) if raw_thr is not None else 0.350
         median_tc = float(raw_bundle.get("total_charges_median", 1397.475))
-        feature_cols = raw_bundle.get("feature_cols") or raw_bundle.get("input_features") or (ALL_NUM_COLS + RAW_CAT_COLS)
+        feature_cols = (
+            raw_bundle.get("feature_cols")
+            or raw_bundle.get("input_features")
+            or (ALL_NUM_COLS + RAW_CAT_COLS)
+        )
 
         return {
             "model": model,
@@ -306,17 +304,47 @@ def load_model_bundle(uploaded_bytes=None):
             "is_fallback": False,
             "source_label": source_label,
         }
-    else:
-        return {
-            "model": raw_bundle,
-            "preprocessor": None,
-            "kmeans": None,
-            "threshold": 0.350,
-            "total_charges_median": 1397.475,
-            "feature_cols": ALL_NUM_COLS + RAW_CAT_COLS,
-            "is_fallback": False,
-            "source_label": source_label,
-        }
+
+    if raw_bundle is None or not hasattr(raw_bundle, "predict_proba"):
+        raise ValueError("Isi file .joblib bukan model yang mendukung predict_proba.")
+
+    return {
+        "model": raw_bundle,
+        "preprocessor": None,
+        "kmeans": None,
+        "threshold": 0.350,
+        "total_charges_median": 1397.475,
+        "feature_cols": ALL_NUM_COLS + RAW_CAT_COLS,
+        "is_fallback": False,
+        "source_label": source_label,
+    }
+
+
+@st.cache_resource
+def load_model_bundle(uploaded_bytes=None):
+    """Memuat churn_model_bundle.joblib dengan proteksi anti-crash saat beda versi scikit-learn."""
+    local_path = None
+    if os.path.exists(DEFAULT_MODEL_PATH):
+        local_path = DEFAULT_MODEL_PATH
+    elif os.path.exists("churn_model_bundle.joblib"):
+        local_path = "churn_model_bundle.joblib"
+
+    try:
+        if uploaded_bytes is not None:
+            raw_bundle = joblib.load(io.BytesIO(uploaded_bytes))
+            return _extract_bundle(raw_bundle, "File Upload Pengguna (.joblib)")
+        if local_path is not None:
+            raw_bundle = joblib.load(local_path)
+            return _extract_bundle(raw_bundle, "Lokal: churn_model_bundle.joblib")
+
+        bundle = build_fallback_bundle()
+        bundle["source_label"] = "Mode Demo Internal (File .joblib belum ditemukan)"
+        return bundle
+    except Exception as err:
+        bundle = build_fallback_bundle()
+        bundle["source_label"] = "Mode Demo Internal (Fallback Anti-Crash)"
+        bundle["load_error"] = f"{type(err).__name__}: {err}"
+        return bundle
 
 
 def run_prediction(df_raw: pd.DataFrame, bundle: dict, threshold: float) -> pd.DataFrame:
@@ -325,36 +353,44 @@ def run_prediction(df_raw: pd.DataFrame, bundle: dict, threshold: float) -> pd.D
     model = bundle["model"]
     preprocessor = bundle.get("preprocessor")
     kmeans = bundle.get("kmeans")
+    feature_cols = bundle.get("feature_cols") or (ALL_NUM_COLS + RAW_CAT_COLS)
 
     if preprocessor is not None:
         try:
-            X_input = df_feat[bundle["feature_cols"]]
+            X_input = df_feat[feature_cols]
             X_transformed = preprocessor.transform(X_input)
         except Exception:
             df_alt = df_feat.copy()
-            df_alt["SeniorCitizen"] = df_alt["SeniorCitizen"].replace({"Yes": 1, "No": 0}).astype(int)
-            X_input = df_alt[bundle["feature_cols"]]
+            if "SeniorCitizen" in df_alt.columns:
+                df_alt["SeniorCitizen"] = df_alt["SeniorCitizen"].replace({"Yes": 1, "No": 0}).astype(int)
+            X_input = df_alt[feature_cols]
             X_transformed = preprocessor.transform(X_input)
 
         probs = model.predict_proba(X_transformed)[:, 1]
         if kmeans is not None:
-            clusters = kmeans.predict(X_transformed)
+            try:
+                clusters = kmeans.predict(X_transformed)
+            except Exception:
+                clusters = np.where(df_feat["tenure"] < 15, 1, np.where(df_feat["tenure"] > 45, 2, 0))
         else:
             clusters = np.where(df_feat["tenure"] < 15, 1, np.where(df_feat["tenure"] > 45, 2, 0))
     else:
         try:
-            probs = model.predict_proba(df_feat[bundle["feature_cols"]])[:, 1]
+            probs = model.predict_proba(df_feat[feature_cols])[:, 1]
         except Exception:
             df_alt = df_feat.copy()
-            df_alt["SeniorCitizen"] = df_alt["SeniorCitizen"].replace({"Yes": 1, "No": 0}).astype(int)
-            probs = model.predict_proba(df_alt[bundle["feature_cols"]])[:, 1]
+            if "SeniorCitizen" in df_alt.columns:
+                df_alt["SeniorCitizen"] = df_alt["SeniorCitizen"].replace({"Yes": 1, "No": 0}).astype(int)
+            probs = model.predict_proba(df_alt[feature_cols])[:, 1]
         clusters = np.where(df_feat["tenure"] < 15, 1, np.where(df_feat["tenure"] > 45, 2, 0))
 
     preds = (probs >= threshold).astype(int)
 
     results = df_feat.copy()
     results["Cluster_ID"] = clusters
-    results["Segmen_Pelanggan"] = [CLUSTER_DESCRIPTIONS.get(int(c), {}).get("name", f"Cluster {c}") for c in clusters]
+    results["Segmen_Pelanggan"] = [
+        CLUSTER_DESCRIPTIONS.get(int(c), {}).get("name", f"Cluster {c}") for c in clusters
+    ]
     results["Probabilitas_Churn"] = np.round(probs, 4)
     results["Prediksi_Churn"] = np.where(preds == 1, "Yes (Berisiko Churn)", "No (Bertahan)")
     results["Status_Risiko"] = np.where(
@@ -400,11 +436,17 @@ with st.sidebar:
 
     bundle = load_model_bundle(uploaded_joblib.getvalue() if uploaded_joblib is not None else None)
 
-    if bundle.get("is_fallback"):
+    if bundle.get("load_error"):
         st.warning(
-            "File `churn_model_bundle.joblib` belum ditemukan di folder lokal. "
-            "Aplikasi berjalan menggunakan **Model Demo Internal** dengan arsitektur identik. "
-            "Anda dapat mengunggah `.joblib` hasil export Colab di atas."
+            f"File `.joblib` gagal dibaca di environment ini (`{bundle.get('load_error')}`). "
+            f"Versi `scikit-learn` aktif saat ini adalah `{sklearn.__version__}`. "
+            "Aplikasi otomatis memakai **Model Demo Internal** supaya tetap berjalan tanpa error. "
+            "Untuk memakai model asli Colab di Streamlit Cloud, samakan `scikit-learn==VERSI_COLAB` di `requirements.txt`."
+        )
+    elif bundle.get("is_fallback"):
+        st.warning(
+            "File `churn_model_bundle.joblib` belum ditemukan di folder yang sama dengan `app.py`. "
+            "Aplikasi berjalan menggunakan **Model Demo Internal** dengan arsitektur identik."
         )
     else:
         st.success(f"Artefak aktif: **{bundle.get('source_label')}**")
@@ -421,12 +463,13 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown(
-        """
+        f"""
         **Identitas Proyek:**
         - **Mata Kuliah:** IS389 Data Analysis
         - **Kelompok:** Kelompok 6 (UMN)
         - **Algoritma Utama:** Tuned Gradient Boosting & K-Means ($K=3$)
         - **Performa Uji:** F1-Score `0.6399` | Recall `72.46%` | AUC `0.8443`
+        - **Scikit-Learn Aktif:** `{sklearn.__version__}`
         """
     )
 
@@ -688,16 +731,19 @@ with tab2:
                 ax1.set_ylabel("Jumlah Pelanggan")
                 ax1.grid(axis="y", linestyle="--", alpha=0.4)
                 st.pyplot(fig1)
+                plt.close(fig1)
 
             with chart_c2:
                 st.markdown("**Distribusi Segmen Klaster K-Means**")
                 fig2, ax2 = plt.subplots(figsize=(5.5, 3.4))
                 cluster_counts = pred_df["Cluster_ID"].value_counts().sort_index()
                 labels = [f"Cluster {i}" for i in cluster_counts.index]
-                ax2.bar(labels, cluster_counts.values, color=["#2563eb", "#f59e0b", "#0d9488"], width=0.5)
+                bar_colors = ["#2563eb", "#f59e0b", "#0d9488"][: len(cluster_counts)]
+                ax2.bar(labels, cluster_counts.values, color=bar_colors, width=0.5)
                 ax2.set_ylabel("Jumlah Pelanggan")
                 ax2.grid(axis="y", linestyle="--", alpha=0.4)
                 st.pyplot(fig2)
+                plt.close(fig2)
 
             filter_risk = st.selectbox(
                 "Filter Tampilan Tabel:",
@@ -785,12 +831,12 @@ with tab4:
     st.subheader("Sinkronisasi Artefak Model dari Google Colab")
     st.write(
         "Jalankan sel berikut di bagian akhir notebook `Customer_Churn_Prediction_Kelompok_6_REVISI_DOSEN.ipynb` "
-        "agar file `churn_model_bundle.joblib` terunduh dan langsung terbaca oleh `app.py` ini:"
+        "agar file `churn_model_bundle.joblib` dan `requirements.txt` otomatis sama versinya:"
     )
     colab_snippet = """import joblib
+import sklearn
 from google.colab import files
 
-# Pastikan variabel preprocessor, kmeans_model, best_gb_model, dan best_threshold sesuai di notebook
 bundle = {
     "model": best_gb_model,
     "preprocessor": preprocessor,
@@ -801,7 +847,12 @@ bundle = {
 }
 
 joblib.dump(bundle, "churn_model_bundle.joblib")
+
+with open("requirements.txt", "w") as f:
+    f.write(f"streamlit\\npandas\\nnumpy\\nscikit-learn=={sklearn.__version__}\\njoblib\\nmatplotlib\\n")
+
 files.download("churn_model_bundle.joblib")
-print("Berhasil menyimpan churn_model_bundle.joblib!")
+files.download("requirements.txt")
+print("Berhasil export bundle + requirements.txt dengan scikit-learn:", sklearn.__version__)
 """
     st.code(colab_snippet, language="python")
